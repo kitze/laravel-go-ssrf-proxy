@@ -770,7 +770,6 @@ func TestCORSMiddlewareAllowlistRegexWildcardAndCredentials(t *testing.T) {
 		"https://app.example.com",
 		"https://a.b.example.com",
 		"https://sub.multi.test",
-		"http://sub.multi.test",
 		"app://sizzy-desktop",
 		"https://dynamic.allowed.dev",
 		"http://localhost",
@@ -789,6 +788,7 @@ func TestCORSMiddlewareAllowlistRegexWildcardAndCredentials(t *testing.T) {
 		"https://evil.example",
 		"https://example.com",          // apex does not match *.example.com
 		"http://app.example.com",       // wrong scheme for https://*.example.com
+		"http://sub.multi.test",        // scheme-less *.multi.test defaults to https:// when AllowCredentials=true
 		"https://app.example.com:8443", // unexpected port
 		"https://evil-example.com",     // label boundary bypass attempt
 		"https://example.com.evil.com", // suffix spoof
@@ -814,9 +814,10 @@ func TestCORSMiddlewareAllowlistRegexWildcardAndCredentials(t *testing.T) {
 		_, _ = w.Write([]byte("ok"))
 	}))
 
-	// 1. Preflight OPTIONS must NOT call next
+	// 1. Preflight OPTIONS (with Access-Control-Request-Method) must NOT call next
 	optReq := httptest.NewRequest(http.MethodOptions, "/api", nil)
 	optReq.Header.Set("Origin", "https://app.example.com")
+	optReq.Header.Set("Access-Control-Request-Method", http.MethodPost)
 	optRec := httptest.NewRecorder()
 	h.ServeHTTP(optRec, optReq)
 	if nextCalled.Load() {
@@ -827,6 +828,18 @@ func TestCORSMiddlewareAllowlistRegexWildcardAndCredentials(t *testing.T) {
 		optRec.Header().Get("Access-Control-Allow-Credentials") != "true" ||
 		optRec.Header().Get("Access-Control-Max-Age") != "3600" {
 		t.Fatalf("unexpected OPTIONS headers: code=%d hdr=%+v", optRec.Code, optRec.Header())
+	}
+
+	// 1b. Non-preflight OPTIONS (without Access-Control-Request-Method) passes through to next handler
+	plainOptReq := httptest.NewRequest(http.MethodOptions, "/api", nil)
+	plainOptReq.Header.Set("Origin", "https://app.example.com")
+	plainOptRec := httptest.NewRecorder()
+	h.ServeHTTP(plainOptRec, plainOptReq)
+	if !nextCalled.Load() {
+		t.Fatal("non-preflight OPTIONS without Access-Control-Request-Method must invoke next handler")
+	}
+	if plainOptRec.Code != http.StatusOK || plainOptRec.Header().Get("Access-Control-Allow-Origin") != "https://app.example.com" {
+		t.Fatalf("unexpected non-preflight OPTIONS response: code=%d hdr=%+v", plainOptRec.Code, plainOptRec.Header())
 	}
 
 	// 2. Evil origin strips upstream ACAO/ACAC and leaves Vary: Accept-Encoding, Origin
@@ -974,6 +987,7 @@ func TestConcurrentRaceSafety(t *testing.T) {
 			case 2:
 				req := httptest.NewRequest(http.MethodOptions, "/proxy", nil)
 				req.Header.Set("Origin", "https://sub.trusted.example")
+				req.Header.Set("Access-Control-Request-Method", http.MethodGet)
 				rec := httptest.NewRecorder()
 				p.ServeHTTP(rec, req)
 				if rec.Code != http.StatusNoContent || rec.Header().Get("Access-Control-Allow-Origin") != "https://sub.trusted.example" {
@@ -986,4 +1000,51 @@ func TestConcurrentRaceSafety(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestCORSFlushWritesHeadersAndSchemelessWildcardPolicy(t *testing.T) {
+	t.Parallel()
+
+	// 1. Without AllowCredentials, scheme-less wildcard still permits http:// and https://.
+	noCredCfg := ssrfproxy.CORSConfig{
+		AllowedOrigins:   []string{"*.multi.test"},
+		AllowCredentials: false,
+	}
+	if noCredCfg.ResolveOrigin("http://sub.multi.test") != "http://sub.multi.test" ||
+		noCredCfg.ResolveOrigin("https://sub.multi.test") != "https://sub.multi.test" {
+		t.Fatal("scheme-less wildcard without credentials should allow both http and https")
+	}
+
+	// 2. With AllowCredentials, scheme-less wildcard defaults to https:// only.
+	credCfg := ssrfproxy.CORSConfig{
+		AllowedOrigins:   []string{"*.multi.test"},
+		AllowCredentials: true,
+	}
+	if credCfg.ResolveOrigin("http://sub.multi.test") != "" {
+		t.Fatal("scheme-less wildcard with AllowCredentials=true must reject http://")
+	}
+	if credCfg.ResolveOrigin("https://sub.multi.test") != "https://sub.multi.test" {
+		t.Fatal("scheme-less wildcard with AllowCredentials=true must allow https://")
+	}
+
+	// 3. Flush() before WriteHeader/Write triggers WriteHeader(200) so CORS headers are applied and upstream ones stripped before flushing.
+	var flushedWithHeaders bool
+	h := ssrfproxy.CORSMiddleware(credCfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "https://evil.upstream")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		flushedWithHeaders = w.Header().Get("Access-Control-Allow-Origin") == "https://sub.multi.test"
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	req.Header.Set("Origin", "https://sub.multi.test")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if !rec.Flushed || rec.Code != http.StatusOK || !flushedWithHeaders {
+		t.Fatalf("Flush did not apply CORS headers before flushing: flushed=%v code=%d hdr=%+v", rec.Flushed, rec.Code, rec.Header())
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "https://sub.multi.test" ||
+		rec.Header().Get("Access-Control-Allow-Credentials") != "true" {
+		t.Fatalf("unexpected flushed CORS headers: %+v", rec.Header())
+	}
 }

@@ -87,7 +87,7 @@ func (c CORSConfig) ResolveOrigin(origin string) string {
 			}
 			continue
 		}
-		if matchOriginPattern(origin, pat) {
+		if matchOriginPattern(origin, pat, c.AllowCredentials) {
 			return origin
 		}
 	}
@@ -123,12 +123,14 @@ func isLocalhostOrigin(origin string) bool {
 	return true
 }
 
-func matchOriginPattern(origin, pattern string) bool {
+func matchOriginPattern(origin, pattern string, allowCredentials bool) bool {
 	if origin == pattern {
 		return true
 	}
 
 	// Wildcard subdomain support: "https://*.example.com" (with optional port) or "*.example.com".
+	// When AllowCredentials is enabled, scheme-less wildcard patterns default to "https"
+	// so credentialed responses are never exposed over plaintext http://.
 	if !strings.Contains(pattern, "*.") {
 		return false
 	}
@@ -149,6 +151,8 @@ func matchOriginPattern(origin, pattern string) bool {
 	if idx := strings.Index(pattern, "://"); idx >= 0 {
 		patScheme = strings.ToLower(pattern[:idx])
 		patHostPort = pattern[idx+3:]
+	} else if allowCredentials {
+		patScheme = "https"
 	}
 	if patScheme != "" && patScheme != origScheme {
 		return false
@@ -243,7 +247,7 @@ func CORSMiddleware(cfg CORSConfig) func(http.Handler) http.Handler {
 			origin := r.Header.Get("Origin")
 			allowed := cfg.ResolveOrigin(origin)
 
-			if r.Method == http.MethodOptions {
+			if r.Method == http.MethodOptions && strings.TrimSpace(r.Header.Get("Access-Control-Request-Method")) != "" {
 				hdr := w.Header()
 				StripUpstreamCORSHeaders(hdr)
 				if allowed != "" {
@@ -314,6 +318,9 @@ func (rw *corsResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (rw *corsResponseWriter) Flush() {
+	if !rw.wroteHeader {
+		rw.WriteHeader(http.StatusOK)
+	}
 	if f, ok := rw.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
