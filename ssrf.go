@@ -31,6 +31,10 @@ var (
 
 	// ErrResponseTooLarge is returned when an upstream response exceeds MaxResponseBytes.
 	ErrResponseTooLarge = errors.New("ssrfproxy: upstream response exceeded max response bytes")
+
+	// ErrUnsupportedEncoding is returned when an upstream response uses a Content-Encoding
+	// that the proxy cannot decode safely.
+	ErrUnsupportedEncoding = errors.New("ssrfproxy: unsupported upstream content-encoding")
 )
 
 const (
@@ -548,7 +552,7 @@ func NewCheckRedirect(policy Policy) func(req *http.Request, via []*http.Request
 		if policy.DisableRedirects {
 			return fmt.Errorf("%w: redirects disabled", ErrUpstreamBlocked)
 		}
-		if len(via) >= maxHops {
+		if len(via) > maxHops {
 			return fmt.Errorf("%w (%d)", ErrTooManyRedirects, maxHops)
 		}
 		if err := policy.ValidateURL(req.URL); err != nil {

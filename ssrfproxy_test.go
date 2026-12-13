@@ -423,8 +423,8 @@ func TestRedirectRevalidationAndHeaderStripping(t *testing.T) {
 	if _, err := clientMax3.Get("https://public.example/loop"); !errors.Is(err, ssrfproxy.ErrTooManyRedirects) {
 		t.Fatalf("expected ErrTooManyRedirects, got %v", err)
 	}
-	if hops.Load() != 3 {
-		t.Fatalf("expected 3 hops before stopping, got %d", hops.Load())
+	if hops.Load() != 4 {
+		t.Fatalf("expected 1 initial request + 3 redirect hops (4 requests total), got %d", hops.Load())
 	}
 
 	// 6. DisableRedirects blocks even same-origin redirect
@@ -611,7 +611,14 @@ func TestProxyHeaderScrubbingByteCapsAndTimeouts(t *testing.T) {
 		}),
 	})
 	recStream := httptest.NewRecorder()
-	pStreamCap.ServeHTTP(recStream, httptest.NewRequest(http.MethodGet, "/proxy?url=https://upstream.example/big", nil))
+	var panicked any
+	func() {
+		defer func() { panicked = recover() }()
+		pStreamCap.ServeHTTP(recStream, httptest.NewRequest(http.MethodGet, "/proxy?url=https://upstream.example/big", nil))
+	}()
+	if panicked != http.ErrAbortHandler {
+		t.Fatalf("expected http.ErrAbortHandler abort on mid-stream overflow, got %v", panicked)
+	}
 	if recStream.Body.Len() > 40*1024 {
 		t.Fatalf("stream exceeded MaxResponseBytes: wrote %d bytes", recStream.Body.Len())
 	}

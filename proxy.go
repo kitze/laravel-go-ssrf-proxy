@@ -1,7 +1,6 @@
 package ssrfproxy
 
 import (
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -9,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -137,9 +137,14 @@ func ScrubRequestHeaders(src http.Header, cfg HeaderScrubConfig) http.Header {
 }
 
 // ScrubResponseHeaders sanitizes upstream response headers:
-//   - Drops Content-Length when upstream was compressed/decompressed (keeping exact
-//     Content-Length for unencoded binary streams).
-//   - Strips hop-by-hop headers, Transfer-Encoding, Content-Encoding, and upstream Access-Control-*.
+//   - When uncompressed is true (bytes were decoded), drops Content-Length,
+//     Content-Encoding, and stale representation validators/digests, and sets
+//     Content-Encoding: identity when ForceIdentityEncoding is enabled.
+//   - When uncompressed is false and the upstream response has no encoding (or only identity),
+//     normalizes Content-Encoding according to ForceIdentityEncoding while preserving Content-Length.
+//   - When uncompressed is false and the upstream response still carries a non-identity
+//     Content-Encoding, preserves Content-Encoding so compressed bytes are never mislabeled.
+//   - Strips hop-by-hop headers, Transfer-Encoding, and upstream Access-Control-*.
 //   - Strips Set-Cookie and iframe/CSP headers when enabled in cfg.
 func ScrubResponseHeaders(src http.Header, uncompressed bool, cfg HeaderScrubConfig) http.Header {
 	out := make(http.Header, len(src)+1)
@@ -150,14 +155,10 @@ func ScrubResponseHeaders(src http.Header, uncompressed bool, cfg HeaderScrubCon
 		}
 	}
 
-	upstreamEncoding := strings.ToLower(strings.TrimSpace(out.Get("Content-Encoding")))
-	if uncompressed || (upstreamEncoding != "" && upstreamEncoding != "identity") {
-		out.Del("Content-Length")
-	}
+	encodings := parseContentEncodings(out)
 
 	stripHopByHop(out)
 
-	out.Del("Content-Encoding")
 	out.Del("Transfer-Encoding")
 	StripUpstreamCORSHeaders(out)
 
@@ -174,10 +175,50 @@ func ScrubResponseHeaders(src http.Header, uncompressed bool, cfg HeaderScrubCon
 			out.Del(t)
 		}
 	}
-	if cfg.ForceIdentityEncoding {
-		out.Set("Content-Encoding", "identity")
+
+	switch {
+	case uncompressed:
+		out.Del("Content-Length")
+		out.Del("Content-Encoding")
+		stripTransformedRepresentationHeaders(out)
+		if cfg.ForceIdentityEncoding {
+			out.Set("Content-Encoding", "identity")
+		}
+	case len(encodings) == 0:
+		out.Del("Content-Encoding")
+		if cfg.ForceIdentityEncoding {
+			out.Set("Content-Encoding", "identity")
+		}
+	default:
+		// Encoded payload was not decoded; preserve Content-Encoding accurately.
 	}
 	return out
+}
+
+func parseContentEncodings(h http.Header) []string {
+	var out []string
+	for _, raw := range h.Values("Content-Encoding") {
+		for _, part := range strings.Split(raw, ",") {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if tok == "" || tok == "identity" {
+				continue
+			}
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+func isSingleGzipEncoding(encodings []string) bool {
+	return len(encodings) == 1 && (encodings[0] == "gzip" || encodings[0] == "x-gzip")
+}
+
+func stripTransformedRepresentationHeaders(h http.Header) {
+	h.Del("ETag")
+	h.Del("Content-MD5")
+	h.Del("Digest")
+	h.Del("Content-Digest")
+	h.Del("Repr-Digest")
 }
 
 func stripHopByHop(h http.Header) {
@@ -234,6 +275,10 @@ type ProxyConfig struct {
 	// MaxHTMLRewriteBytes caps buffered HTML size when MetaRefresh sanitization is active
 	// (defaults to DefaultMaxHTMLRewriteBytes = 2 MiB).
 	MaxHTMLRewriteBytes int64
+
+	// StreamingContentTypes lists additional media types (beyond "text/event-stream")
+	// that should stream immediately with per-chunk flushing instead of buffering an initial probe.
+	StreamingContentTypes []string
 
 	// CORS optionally wraps the proxy handler in CORSMiddleware.
 	CORS *CORSConfig
@@ -297,18 +342,50 @@ func NewSubPathProxy(upstreamBaseURL, targetSubPath string, cfg ProxyConfig) (*P
 	if err != nil {
 		return nil, err
 	}
-	cleanURL := strings.TrimRight(parsed.String(), "/")
-	baseURL := strings.TrimSuffix(cleanURL, targetSubPath)
-	fullTarget := baseURL + targetSubPath
+	if err := ValidateSafeSubpath(targetSubPath); err != nil {
+		return nil, err
+	}
+
+	base := *parsed
+	base.Fragment = ""
+	base.RawFragment = ""
+
+	normSub := strings.TrimRight(targetSubPath, "/")
+	if normSub != "" && !strings.HasPrefix(normSub, "/") {
+		normSub = "/" + normSub
+	}
+
+	cleanPath := strings.TrimRight(base.Path, "/")
+	if normSub != "" {
+		cleanPath = strings.TrimSuffix(cleanPath, normSub) + normSub
+	} else if cleanPath == "" && targetSubPath == "/" {
+		cleanPath = "/"
+	}
+	base.Path = cleanPath
+
+	if base.RawPath != "" {
+		cleanRaw := strings.TrimRight(base.RawPath, "/")
+		if normSub != "" {
+			cleanRaw = strings.TrimSuffix(cleanRaw, normSub) + normSub
+		} else if cleanRaw == "" && targetSubPath == "/" {
+			cleanRaw = "/"
+		}
+		base.RawPath = cleanRaw
+	}
 
 	targetFn := func(r *http.Request) (string, error) {
 		if err := ValidateSafeQuery(r.URL.RawQuery); err != nil {
 			return "", err
 		}
+		u := base
 		if r.URL.RawQuery != "" {
-			return fullTarget + "?" + r.URL.RawQuery, nil
+			if u.RawQuery != "" {
+				u.RawQuery += "&" + r.URL.RawQuery
+			} else {
+				u.RawQuery = r.URL.RawQuery
+			}
 		}
-		return fullTarget, nil
+		return u.String(), nil
 	}
 	return newProxyWithTarget(cfg, targetFn), nil
 }
@@ -387,7 +464,13 @@ func buildPrefixProxyURL(base *url.URL, routePrefix, reqPath, rawPath, rawQuery 
 	u := *base
 	u.Path = strings.TrimRight(base.Path, "/") + targetPath
 	u.RawPath = ""
-	u.RawQuery = rawQuery
+	if rawQuery != "" {
+		if u.RawQuery != "" {
+			u.RawQuery += "&" + rawQuery
+		} else {
+			u.RawQuery = rawQuery
+		}
+	}
 	u.Fragment = ""
 	u.RawFragment = ""
 
@@ -463,49 +546,89 @@ func (p *Proxy) serveProxy(w http.ResponseWriter, r *http.Request) {
 			p.writeError(w, r, http.StatusBadGateway, err, "Upstream blocked")
 			return
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			p.writeError(w, r, http.StatusGatewayTimeout, err, "Upstream timeout")
-			return
+		status, msg := upstreamReadStatus(err, "Upstream request failed")
+		p.writeError(w, r, status, err, msg)
+		return
+	}
+	defer func() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
 		}
-		p.writeError(w, r, http.StatusBadGateway, err, "Upstream request failed")
-		return
-	}
-	defer resp.Body.Close()
+	}()
 
-	upstreamEncoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-	isEncoded := upstreamEncoding != "" && upstreamEncoding != "identity"
-
-	// Fast-fail on known oversized unencoded responses before writing any headers.
-	if p.cfg.MaxResponseBytes > 0 && !resp.Uncompressed && !isEncoded && resp.ContentLength > p.cfg.MaxResponseBytes {
-		p.writeError(w, r, http.StatusBadGateway, ErrResponseTooLarge, "Upstream response too large")
-		return
-	}
-
-	respHeaders := ScrubResponseHeaders(resp.Header, resp.Uncompressed, p.headers)
-
+	// Handle bodyless responses (HEAD, 204, 205, 304) before applying body-size or decoding checks.
 	if r.Method == http.MethodHead ||
 		resp.StatusCode == http.StatusNoContent ||
 		resp.StatusCode == http.StatusResetContent ||
 		resp.StatusCode == http.StatusNotModified {
+		respHeaders := ScrubResponseHeaders(resp.Header, resp.Uncompressed, p.headers)
 		copyHeaders(w.Header(), respHeaders)
 		w.WriteHeader(resp.StatusCode)
 		return
 	}
 
-	var reader io.Reader = resp.Body
-	if !resp.Uncompressed && upstreamEncoding == "gzip" {
-		br := bufio.NewReader(resp.Body)
-		if magic, peekErr := br.Peek(2); peekErr == nil && len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
-			if gr, gzErr := gzip.NewReader(br); gzErr == nil {
-				defer gr.Close()
-				reader = gr
-			} else {
-				reader = br
+	// Never rewrite partial HTML representations with stale Content-Range metadata.
+	// If the client requested a Range on an HTML page while MetaRefresh rewriting is enabled,
+	// re-fetch the complete representation without Range headers.
+	if resp.StatusCode == http.StatusPartialContent &&
+		p.cfg.MetaRefresh != MetaRefreshPassthrough &&
+		isHTMLContentType(resp.Header.Get("Content-Type")) {
+		if r.Method == http.MethodGet && (r.Header.Get("Range") != "" || r.Header.Get("If-Range") != "") {
+			_ = resp.Body.Close()
+			resp = nil
+			fullReq, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, parsedTarget.String(), nil)
+			if reqErr != nil {
+				p.writeError(w, r, http.StatusBadRequest, reqErr, "Invalid upstream request")
+				return
 			}
-		} else {
-			reader = br
+			fullReq.Header = ScrubRequestHeaders(r.Header, p.headers)
+			fullReq.Header.Del("Range")
+			fullReq.Header.Del("If-Range")
+			fullResp, doErr := p.httpClient.Do(fullReq)
+			if doErr != nil {
+				if errors.Is(doErr, ErrUpstreamBlocked) || errors.Is(doErr, ErrTooManyRedirects) {
+					p.writeError(w, r, http.StatusBadGateway, doErr, "Upstream blocked")
+					return
+				}
+				status, msg := upstreamReadStatus(doErr, "Upstream request failed")
+				p.writeError(w, r, status, doErr, msg)
+				return
+			}
+			resp = fullResp
+		}
+		if resp.StatusCode == http.StatusPartialContent {
+			p.writeError(w, r, http.StatusBadGateway, errors.New("ssrfproxy: cannot sanitize partial HTML response"), "Upstream returned partial HTML response")
+			return
 		}
 	}
+
+	encodings := parseContentEncodings(resp.Header)
+	singleGzip := !resp.Uncompressed && isSingleGzipEncoding(encodings)
+	if !resp.Uncompressed && len(encodings) > 0 && !singleGzip {
+		p.writeError(w, r, http.StatusBadGateway, ErrUnsupportedEncoding, "Unsupported upstream content encoding")
+		return
+	}
+
+	// Fast-fail on known oversized unencoded responses before writing any headers.
+	if p.cfg.MaxResponseBytes > 0 && !resp.Uncompressed && len(encodings) == 0 && resp.ContentLength > p.cfg.MaxResponseBytes {
+		p.writeError(w, r, http.StatusBadGateway, ErrResponseTooLarge, "Upstream response too large")
+		return
+	}
+
+	var reader io.Reader = resp.Body
+	if singleGzip {
+		gr, gzErr := gzip.NewReader(resp.Body)
+		if gzErr != nil {
+			status, msg := upstreamReadStatus(gzErr, "Invalid upstream gzip response")
+			p.writeError(w, r, status, gzErr, msg)
+			return
+		}
+		defer gr.Close()
+		reader = gr
+	}
+
+	decoded := resp.Uncompressed || singleGzip
+	respHeaders := ScrubResponseHeaders(resp.Header, decoded, p.headers)
 
 	// Optional HTML <meta http-equiv="refresh"> sanitization/rewriting.
 	if p.cfg.MetaRefresh != MetaRefreshPassthrough && isHTMLContentType(respHeaders.Get("Content-Type")) {
@@ -524,7 +647,8 @@ func (p *Proxy) serveSanitizedHTML(w http.ResponseWriter, r *http.Request, resp 
 
 	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
 	if err != nil {
-		p.writeError(w, r, http.StatusBadGateway, err, "Failed reading upstream response")
+		status, msg := upstreamReadStatus(err, "Failed reading upstream response")
+		p.writeError(w, r, status, err, msg)
 		return
 	}
 	if int64(len(data)) > limit {
@@ -548,20 +672,30 @@ func (p *Proxy) serveSanitizedHTML(w http.ResponseWriter, r *http.Request, resp 
 		BaseURL:    baseURL,
 		RewriteURL: p.cfg.MetaRefreshRewriteURL,
 	})
+	if !bytes.Equal(sanitized, data) {
+		stripTransformedRepresentationHeaders(respHeaders)
+	}
 	respHeaders.Set("Content-Length", strconv.Itoa(len(sanitized)))
 	copyHeaders(w.Header(), respHeaders)
 	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(sanitized)
+	_ = p.writeCommitted(w, r, sanitized)
 }
 
 func (p *Proxy) streamResponse(w http.ResponseWriter, r *http.Request, statusCode int, respHeaders http.Header, reader io.Reader) {
+	if p.isStreamingContentType(respHeaders.Get("Content-Type")) {
+		p.streamIncremental(w, r, statusCode, respHeaders, reader)
+		return
+	}
+
 	maxBytes := p.cfg.MaxResponseBytes
 	if maxBytes <= 0 {
 		copyHeaders(w.Header(), respHeaders)
 		w.WriteHeader(statusCode)
 		bufPtr := copyBufPool.Get().(*[]byte)
 		defer copyBufPool.Put(bufPtr)
-		_, _ = io.CopyBuffer(w, reader, *bufPtr)
+		if _, err := io.CopyBuffer(w, reader, *bufPtr); err != nil {
+			p.abortStream(r, err)
+		}
 		return
 	}
 
@@ -570,7 +704,8 @@ func (p *Proxy) streamResponse(w http.ResponseWriter, r *http.Request, statusCod
 	probeLimit := min(maxBytes+1, int64(streamChunkSize))
 	probe, readErr := io.ReadAll(io.LimitReader(reader, probeLimit))
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		p.writeError(w, r, http.StatusBadGateway, readErr, "Failed reading upstream response")
+		status, msg := upstreamReadStatus(readErr, "Failed reading upstream response")
+		p.writeError(w, r, status, readErr, msg)
 		return
 	}
 	if int64(len(probe)) > maxBytes {
@@ -578,24 +713,30 @@ func (p *Proxy) streamResponse(w http.ResponseWriter, r *http.Request, statusCod
 		return
 	}
 
-	// If probe hit exact cap, peek 1 more byte before writing headers to detect exact-boundary overflow!
+	// If probe hit exact cap, peek 1 more byte before writing headers to detect exact-boundary overflow or read error.
 	if int64(len(probe)) == maxBytes {
 		var extra [1]byte
-		n, _ := reader.Read(extra[:])
-		if n > 0 {
+		n, extraErr := io.ReadFull(reader, extra[:])
+		switch {
+		case n > 0:
 			p.writeError(w, r, http.StatusBadGateway, ErrResponseTooLarge, "Upstream response too large")
 			return
+		case errors.Is(extraErr, io.EOF):
+			copyHeaders(w.Header(), respHeaders)
+			w.WriteHeader(statusCode)
+			_ = p.writeCommitted(w, r, probe)
+			return
+		default:
+			status, msg := upstreamReadStatus(extraErr, "Failed reading upstream response")
+			p.writeError(w, r, status, extraErr, msg)
+			return
 		}
-		copyHeaders(w.Header(), respHeaders)
-		w.WriteHeader(statusCode)
-		_, _ = w.Write(probe)
-		return
 	}
 
 	copyHeaders(w.Header(), respHeaders)
 	w.WriteHeader(statusCode)
 	if len(probe) > 0 {
-		if _, err := w.Write(probe); err != nil {
+		if err := p.writeCommitted(w, r, probe); err != nil {
 			return
 		}
 	}
@@ -607,14 +748,128 @@ func (p *Proxy) streamResponse(w http.ResponseWriter, r *http.Request, statusCod
 
 	bufPtr := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufPtr)
-	copied, _ := io.CopyBuffer(w, io.LimitReader(reader, remaining), *bufPtr)
+	copied, copyErr := io.CopyBuffer(w, io.LimitReader(reader, remaining), *bufPtr)
+	if copyErr != nil {
+		p.abortStream(r, copyErr)
+	}
 	if copied == remaining {
-		// Check whether upstream still had bytes beyond MaxResponseBytes.
+		// Check whether upstream still had bytes or failed right at MaxResponseBytes.
 		var extra [1]byte
-		if n, _ := reader.Read(extra[:]); n > 0 && p.cfg.OnError != nil {
-			p.cfg.OnError(r, ErrResponseTooLarge)
+		n, extraErr := io.ReadFull(reader, extra[:])
+		switch {
+		case n > 0:
+			p.abortStream(r, ErrResponseTooLarge)
+		case errors.Is(extraErr, io.EOF):
+			// Exact completion.
+		default:
+			p.abortStream(r, extraErr)
 		}
 	}
+}
+
+func (p *Proxy) streamIncremental(w http.ResponseWriter, r *http.Request, statusCode int, respHeaders http.Header, reader io.Reader) {
+	copyHeaders(w.Header(), respHeaders)
+	w.WriteHeader(statusCode)
+	rc := http.NewResponseController(w)
+	_ = rc.Flush()
+
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	buf := *bufPtr
+
+	maxBytes := p.cfg.MaxResponseBytes
+	var total int64
+
+	for {
+		readBuf := buf
+		if maxBytes > 0 {
+			rem := maxBytes - total
+			if rem == 0 {
+				var extra [1]byte
+				n, extraErr := io.ReadFull(reader, extra[:])
+				switch {
+				case n > 0:
+					p.abortStream(r, ErrResponseTooLarge)
+				case errors.Is(extraErr, io.EOF):
+					return
+				default:
+					p.abortStream(r, extraErr)
+				}
+			}
+			if int64(len(readBuf)) > rem {
+				readBuf = readBuf[:rem]
+			}
+		}
+
+		n, readErr := reader.Read(readBuf)
+		if n > 0 {
+			total += int64(n)
+			if err := p.writeCommitted(w, r, readBuf[:n]); err != nil {
+				panic(http.ErrAbortHandler)
+			}
+			_ = rc.Flush()
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return
+			}
+			p.abortStream(r, readErr)
+		}
+	}
+}
+
+func (p *Proxy) writeCommitted(w http.ResponseWriter, r *http.Request, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	n, err := w.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		if p.cfg.OnError != nil {
+			p.cfg.OnError(r, err)
+		}
+		return err
+	}
+	return nil
+}
+
+func (p *Proxy) abortStream(r *http.Request, err error) {
+	if p.cfg.OnError != nil {
+		p.cfg.OnError(r, err)
+	}
+	panic(http.ErrAbortHandler)
+}
+
+func upstreamReadStatus(err error, defaultMsg string) (int, string) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout, "Upstream timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return http.StatusGatewayTimeout, "Upstream timeout"
+	}
+	return http.StatusBadGateway, defaultMsg
+}
+
+func (p *Proxy) isStreamingContentType(ct string) bool {
+	if ct == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		mediaType = strings.TrimSpace(strings.Split(ct, ";")[0])
+	}
+	if strings.EqualFold(mediaType, "text/event-stream") {
+		return true
+	}
+	for _, configured := range p.cfg.StreamingContentTypes {
+		if strings.EqualFold(strings.TrimSpace(configured), mediaType) {
+			return true
+		}
+	}
+	return false
 }
 
 func isHTMLContentType(ct string) bool {

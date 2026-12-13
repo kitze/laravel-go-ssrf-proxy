@@ -305,6 +305,10 @@ func (rw *corsResponseWriter) WriteHeader(statusCode int) {
 	if rw.wroteHeader {
 		return
 	}
+	if statusCode >= 100 && statusCode < 200 && statusCode != http.StatusSwitchingProtocols {
+		rw.ResponseWriter.WriteHeader(statusCode)
+		return
+	}
 	rw.wroteHeader = true
 	rw.applyCORSHeaders()
 	rw.ResponseWriter.WriteHeader(statusCode)
@@ -317,13 +321,15 @@ func (rw *corsResponseWriter) Write(p []byte) (int, error) {
 	return rw.ResponseWriter.Write(p)
 }
 
-func (rw *corsResponseWriter) Flush() {
+func (rw *corsResponseWriter) FlushError() error {
 	if !rw.wroteHeader {
 		rw.WriteHeader(http.StatusOK)
 	}
-	if f, ok := rw.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+	return http.NewResponseController(rw.ResponseWriter).Flush()
+}
+
+func (rw *corsResponseWriter) Flush() {
+	_ = rw.FlushError()
 }
 
 func (rw *corsResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
